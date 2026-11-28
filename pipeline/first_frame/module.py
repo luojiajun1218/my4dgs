@@ -43,7 +43,7 @@ class DensifyConfig:
     interval: int = 100
     grad_threshold: float = 2e-4
     opacity_reset_interval: int = 30000
-    max_gaussians: int = 10000000
+    max_gaussians: Optional[int] = 10000000  # None disables the population limit.
 
 
 @dataclass
@@ -152,7 +152,7 @@ class Module(BaseModule):
         loss_dssim = 1. - ssim(image, viewpoint.image)
         loss = (1. - self.config.lambda_dssim) * loss_rgb + self.config.lambda_dssim * loss_dssim
         metrics = {'loss/rgb': loss_rgb, 'loss/dssim': loss_dssim,
-                   'psnr': psnr(image, viewpoint.image).mean().double(),
+                   'psnr': psnr(image.unsqueeze(0), viewpoint.image.unsqueeze(0)).mean().double(),
                    'gs': self.renderer.gaussians.get_xyz.shape[0]}
         self.timer.clock('training step').stop()
         self.timer.clock('tensorboard logging').start()
@@ -191,7 +191,8 @@ class Module(BaseModule):
             testing_steps = self.trainer.config.testing_steps + [self.num_steps]
             if self.global_step == testing_steps[0]:
                 save_image(target, path.parent / f'{path.stem}_gt{path.suffix}')
-        metrics = dict(l1=l1_loss(image, target), psnr=psnr(image, target))
+        metrics = dict(l1=l1_loss(image, target),
+                       psnr=psnr(image.unsqueeze(0), target.unsqueeze(0)).mean())
         if self.config.full_eval:
             metrics['ssim'] = ssim(image, target)
             if self.config.lpips_required:
@@ -225,7 +226,8 @@ class Module(BaseModule):
         self.gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
         config = self.config.densify
         if (current_step > config.from_step and current_step % config.interval == 0 and
-                self.gaussians.get_xyz.shape[0] < config.max_gaussians):
+                (config.max_gaussians is None or
+                 self.gaussians.get_xyz.shape[0] < config.max_gaussians)):
             size_threshold = 20 if current_step > config.opacity_reset_interval else None
             self.gaussians.densify_and_prune(config.grad_threshold, 0.005,
                                              self.datamodule.cameras_extent, size_threshold)

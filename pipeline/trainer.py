@@ -199,6 +199,8 @@ class Trainer(BaseTrainer):
             if extension_plan is None:
                 saved_data = ckpt.get('rigid_tree_data_config')
                 current_data = asdict(self.datamodule.config)
+                if isinstance(saved_data, dict) and 'training_color_calibration' not in saved_data:
+                    saved_data = {**saved_data, 'training_color_calibration': ''}
                 if saved_data != current_data:
                     if not isinstance(saved_data, dict) or not saved_data.get('root') or (
                             {**saved_data, 'root': current_data['root']} != current_data):

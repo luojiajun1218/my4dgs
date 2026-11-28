@@ -293,7 +293,7 @@ def progressive_densification_cap(current_step, from_step, until_step, interval,
 def coverage_budgeted_densify_gaussians(module, current_step, visibility_filter,
                                          viewspace_point_tensor, radii, sample_count,
                                          population_cap=None, frontier_fraction=None):
-    """Native topology/pruning with coverage scoring and an exact population cap."""
+    """Native topology/pruning with coverage scoring and an optional population cap."""
     model = module.gaussians
     model.max_radii2D[visibility_filter] = torch.maximum(
         model.max_radii2D[visibility_filter], radii[visibility_filter])
@@ -307,14 +307,18 @@ def coverage_budgeted_densify_gaussians(module, current_step, visibility_filter,
     if event:
         before = len(model.get_xyz)
         cap = cfg.max_gaussians if population_cap is None else population_cap
-        if (isinstance(cap, bool) or not isinstance(cap, int) or
-                cap < 1 or cap > cfg.max_gaussians or before > cap):
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or
+                cap < 1 or (cfg.max_gaussians is not None and cap > cfg.max_gaussians)
+                or before > cap):
             raise ValueError(f'Population {before} exceeds invalid/current strict cap {cap}')
+        # Each eligible parent adds one net GS. With no limit, allow every
+        # eligible parent; this is not a fixed or progressive population budget.
+        remaining = before if cap is None else cap - before
         if frontier_fraction is None:
             stats = coverage_budgeted_selection(
                 model.xyz_gradient_accum, model.denom, sample_count,
                 model.get_scaling, model.percent_dense, module.datamodule.cameras_extent,
-                cfg.grad_threshold, cap - before)
+                cfg.grad_threshold, remaining)
         else:
             first = (cfg.from_step // cfg.interval + 1) * cfg.interval
             offset = ((current_step - first) // cfg.interval) % len(module._frontier_camera_names)
@@ -322,8 +326,10 @@ def coverage_budgeted_densify_gaussians(module, current_step, visibility_filter,
                 model.xyz_gradient_accum, model.denom,
                 module._frontier_gradient_sum, module._frontier_observations,
                 model.get_scaling, model.percent_dense, module.datamodule.cameras_extent,
-                cfg.grad_threshold, cap - before, frontier_fraction, sample_count, offset)
+                cfg.grad_threshold, remaining, frontier_fraction, sample_count, offset)
         selected = stats['selected']
+        if cap is None and frontier_fraction is None and not torch.equal(selected, stats['eligible']):
+            raise ValueError('Unlimited densification must retain all eligible parents')
         # Feed a binary selection carrier into the unchanged native clone/split
         # implementations. Both operations remain responsible for optimizer
         # tensor extension, split sampling and parent removal.
@@ -341,12 +347,13 @@ def coverage_budgeted_densify_gaussians(module, current_step, visibility_filter,
         pruned = int(prune.sum())
         model.prune_points(prune)
         after = len(model.get_xyz)
-        if after > cap or after_densify > cap:
+        if cap is not None and (after > cap or after_densify > cap):
             raise ValueError('Coverage-budgeted densification exceeded its exact GS cap')
         candidates = stats['eligible']
         report = dict(step=int(current_step), pre_gaussians=before,
-            scheduled_cap=int(cap), configured_final_cap=int(cfg.max_gaussians),
-            remaining_slots=int(cap-before),
+            scheduled_cap=cap, configured_final_cap=cfg.max_gaussians,
+            remaining_slots=None if cap is None else int(cap-before),
+            population_limit_enabled=cap is not None,
             eligible_count=int(candidates.sum()), selected_count=int(selected.sum()),
             selected_clone_count=int(stats['clone'].sum()),
             selected_split_count=int(stats['split'].sum()),
@@ -361,7 +368,8 @@ def coverage_budgeted_densify_gaussians(module, current_step, visibility_filter,
                    'mean view-space gradient * sqrt(visible samples / all camera samples)'),
             selection=('coverage-safe equal camera quotas plus stable coverage-score global top-k'
                        if frontier_fraction is not None else
-                       'stable descending top-k under exact net-population slots'))
+                       ('all coverage-eligible parents; no population limit' if cap is None else
+                        'stable descending top-k under exact net-population slots')))
         if frontier_fraction is not None:
             report.update(frontier_fraction=stats['frontier_fraction'],
                 frontier_reserve=stats['frontier_reserve'],
@@ -465,12 +473,16 @@ def main():
         help='Override the static fit length (for example a fixed 10k recipe across scenes)')
     parser.add_argument('--max-gaussians',type=int,
         help='Override only the native densification population cap')
+    parser.add_argument('--unlimited-gaussians', action='store_true',
+        help='Disable the first-frame GS population limit (max_gaussians=null)')
+    parser.add_argument('--seed', type=int,
+        help='Set Python, NumPy, and Torch RNG seeds for independent complete runs')
     parser.add_argument('--views-per-step',type=int,default=1,
         help='Average this many training views into each static Adam step; '
              'the checkpoint step count and topology-event count stay unchanged')
     parser.add_argument('--coverage-budgeted-densification',action='store_true',
-        help='Use coverage-weighted stable top-k densification with a strict max-gaussians cap; '
-             'intended for fresh multi-view static training only')
+        help='Use coverage-weighted densification with an optional max-gaussians cap; '
+             'with max_gaussians=null all eligible parents are retained')
     parser.add_argument('--densify-start-cap',type=int,
         help='With coverage budgeting, expose max-gaussians linearly from this first-frame '
              'population through the final scheduled topology event')
@@ -647,6 +659,7 @@ def main():
                 self.module._frontier_gradient_sum=self.module.gaussians._xyz.new_zeros(shape)
                 self.module._frontier_observations=self.module.gaussians._xyz.new_zeros(shape)
             if (args.coverage_budgeted_densification and
+                    self.module.config.densify.max_gaussians is not None and
                     len(self.module.gaussians.get_xyz) > self.module.config.densify.max_gaussians):
                 raise ValueError('Initial GS population already exceeds the strict densification cap')
             if (args.densify_start_cap is not None and
@@ -762,6 +775,15 @@ def main():
     if args.max_gaussians is not None:
         if args.max_gaussians < 1:raise ValueError('--max-gaussians must be positive')
         config.module.densify.max_gaussians=args.max_gaussians
+    if args.unlimited_gaussians:
+        if args.max_gaussians is not None:
+            raise ValueError('--unlimited-gaussians cannot be combined with --max-gaussians')
+        config.module.densify.max_gaussians = None
+    if args.densify_start_cap is not None and config.module.densify.max_gaussians is None:
+        raise ValueError('Progressive densify-start-cap requires a finite max-gaussians cap')
+    if args.seed is not None:
+        if args.seed < 0:raise ValueError('--seed must be nonnegative')
+        config.seed = args.seed
     if args.validate_only:
         print(f'Static pipeline: pipeline.first_frame; steps: {config.trainer.num_init_steps}; '
               f'GS cap: {config.module.densify.max_gaussians}; views/step: {args.views_per_step}; '

@@ -7,7 +7,7 @@ from statistics import mean
 SCENES = ('coffee_martini', 'cook_spinach', 'cut_roasted_beef', 'flame_salmon', 'flame_steak', 'sear_steak')
 MODES = ('baseline', 'depth1', 'depth2', 'depth3', 'depth4', 'depth5')
 METRICS = ('psnr', 'ssim', 'lpips', 'dynamic_kb', 'training_seconds', 'active_regions')
-PREVIOUS = Path('output/experiments/n3dv_hierarchy_ablation_20261115_metadata/all_scenes_summary.json')
+PREVIOUS = Path('output/depth0-5/metadata/n3dv_hierarchy_ablation_20261115_metadata/all_scenes_summary.json')
 
 
 def write_new(path, content):
@@ -83,7 +83,7 @@ def aggregate(metadata, docs):
     lines += ['', '训练时间来自不同日期和系统负载。字节包含动态包和 manifest，不含首帧；固定层组尚未测 FPS。旧 baseline 在第 151–180 步重新训练 gate，且旧版完整源码快照缺失，因此不能仅凭数值归因于层级。各场景为单次运行。', '']
     write_new(docs / '20261116_n3dv_hierarchy_all_scenes_1_to_5_full300.md', '\n'.join(lines))
     write_new(metadata / 'all_scenes_summary.json', json.dumps({'scenes': rows, 'means': averages}, indent=2))
-    best = json.loads(Path('output/best/index.json').read_text())
+    best = json.loads(Path('output/comparison/historical_best_index_20261121.json').read_text())
     candidates = []
     for scene in SCENES:
         historic = best.get(scene, {})

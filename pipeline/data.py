@@ -20,6 +20,9 @@ from libgs.pipeline import DataConfig as BaseDataConfig
 from libgs.pipeline import DataModule as BaseDataModule
 from libgs.data.dataset import base as _libgs_dataset_base
 
+from .train_color import (TrainColorDataset, load_train_color_transforms,
+                          train_color_transform_digest)
+
 
 _libgs_original_resolution_warning = _libgs_dataset_base.warning
 
@@ -58,6 +61,7 @@ class DataConfig(BaseDataConfig):
     shuffle: bool = True
     training_view_seed: Optional[int] = None
     canonical_training_view_order: bool = False
+    training_color_calibration: str = ""  # single-affine RGB recipe; empty disables
     eval_train: bool = True
     first_frame_eval_train: Optional[bool] = None
     eval_test: bool = True
@@ -72,6 +76,12 @@ class DataModule(BaseDataModule):
 
     def __init__(self, config: DataConfig):
         super().__init__(config)
+        if config.training_color_calibration is None:
+            config.training_color_calibration = ''
+        elif isinstance(config.training_color_calibration, Path):
+            config.training_color_calibration = str(config.training_color_calibration)
+        elif not isinstance(config.training_color_calibration, str):
+            raise ValueError('training_color_calibration must be a recipe path or empty')
         if not config.split_train_test:
             raise ValueError('The dataset must use its official training/test camera split')
         if 'eval_pose_indices' in config.extra_dataset_kwargs:
@@ -89,6 +99,11 @@ class DataModule(BaseDataModule):
             **config.extra_dataset_kwargs,
         }
         self.scene = load_scene(*args, **kwargs)
+        self._training_color_transforms = (
+            None if not config.training_color_calibration else
+            load_train_color_transforms(config.training_color_calibration))
+        self._training_color_digest = (None if self._training_color_transforms is None else
+                                       train_color_transform_digest(self._training_color_transforms))
 
     @property
     def cameras_extent(self) -> float:
@@ -108,6 +123,12 @@ class DataModule(BaseDataModule):
         test_names = {item.path.name for item in self.scene.test_dataset.items}
         if training_names & test_names:
             raise ValueError('Dataset training and test cameras overlap')
+        if self._training_color_transforms is not None:
+            calibrated = set(self._training_color_transforms)
+            if calibrated != training_names:
+                raise ValueError('Training color calibration must match training cameras exactly; '
+                                 f'missing={sorted(training_names - calibrated)}, '
+                                 f'extra={sorted(calibrated - training_names)}')
         if self.config.shuffle:  # Multi-res consistent random shuffling
             self.scene.train_dataset.shuffle()
             if self.scene.test_dataset is not None:
@@ -117,8 +138,16 @@ class DataModule(BaseDataModule):
 
     def on_save_checkpoint(self, ckpt: dict):
         ckpt["current_frame"] = self.current_frame
+        if self._training_color_digest is not None:
+            ckpt['training_color_transform_sha256'] = self._training_color_digest
 
     def on_load_checkpoint(self, ckpt: dict):
+        saved_digest = ckpt.get('training_color_transform_sha256')
+        if saved_digest is not None and saved_digest != self._training_color_digest:
+            raise ValueError('Training color calibration differs from the checkpoint')
+        if (saved_digest is None and self._training_color_digest is not None and
+                ckpt.get('current_frame', 0) > 0):
+            raise ValueError('Cannot enable training color calibration when resuming an uncalibrated dynamic checkpoint')
         if "current_frame" in ckpt:
             self.current_frame = ckpt["current_frame"]
 
@@ -141,13 +170,19 @@ class DataModule(BaseDataModule):
             json.dump(json_cams, file)
 
     def get_train_dataset(self, scale: float = 1.0) -> Dataset:
+        frame = self.current_frame if self.current_frame >= 0 else None
+        return self.get_train_dataset_for_frame(frame, scale)
+
+    def get_train_dataset_for_frame(self, frame: Optional[int], scale: float = 1.0) -> Dataset:
         train_dataset = self.scene.train_dataset
-        if self.current_frame >= 0:
-            train_dataset = train_dataset.get_frame_dataset(self.current_frame)
+        if frame is not None:
+            train_dataset = train_dataset.get_frame_dataset(frame)
 
         if scale != 1:
             train_dataset = deepcopy(train_dataset)
         train_dataset.resolution_scale = scale
+        if self._training_color_transforms is not None:
+            return TrainColorDataset(train_dataset, self._training_color_transforms)
         return train_dataset
 
     def get_test_dataset(self, scale: float = 1.0) -> Optional[Dataset]:

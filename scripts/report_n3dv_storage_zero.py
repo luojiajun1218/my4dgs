@@ -5,8 +5,8 @@ from pathlib import Path
 from statistics import mean
 
 SCENES=('coffee_martini','cook_spinach','cut_roasted_beef','flame_salmon','flame_steak','sear_steak')
-PREVIOUS=Path('output/experiments/n3dv_hierarchy_1_5_20261116_metadata/all_scenes_summary.json')
-PREVIOUS_SPEED=Path('output/experiments/n3dv_hierarchy_1_5_20261116_metadata/speed_summary.json')
+PREVIOUS=Path('output/depth0-5/metadata/n3dv_hierarchy_1_5_20261116_metadata/all_scenes_summary.json')
+PREVIOUS_SPEED=Path('output/depth0-5/metadata/n3dv_hierarchy_1_5_20261116_metadata/speed_summary.json')
 
 
 def write_new(path,text):
@@ -61,7 +61,7 @@ def aggregate(metadata,docs):
     lines+=['','关闭整个存储约束是组合消融，不分辨各分项的贡献；运动残差约束与量化仍生效。旧 baseline 完整工作区源码不可得，跨日期、代码版本及负载比较有局限。真实存储含完整动态包和 manifest，不含首帧。','','测速结果：待运行。']
     write_new(docs/'20261117_n3dv_storage_zero_all_scenes_full300.md','\n'.join(lines))
     write_new(metadata/'all_scenes_summary.json',json.dumps(dict(scenes=scenes,means=averages),indent=2))
-    best=json.loads(Path('output/best/index.json').read_text());results=[]
+    best=json.loads(Path('output/comparison/historical_best_index_20261121.json').read_text());results=[]
     for s in SCENES:
         r,b=scenes[s]['zero'],best.get(s,{});p,size=b.get('dynamic_psnr'),b.get('complete_update_bytes')
         valid=b.get('dynamic_frames',0)>=299 and b.get('last_complete_frame',-1)>=299 and isinstance(p,(float,int)) and isinstance(size,(float,int))

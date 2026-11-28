@@ -1,0 +1,17 @@
+# recongs：Meeting Rooms discussion 全 300 帧
+
+使用该项目的模型和训练配置，独立训练首帧并继续训练 299 帧；使用 40,000 点 MVS 初始化，cam00 测试、其余 12 台训练。图像通过软链接读取。加入 COLMAP 相机适配以保留去畸变图像的内外参；没有修改项目原训练代码。
+
+| 指标 | 数值 |
+|---|---:|
+| 首帧测试 PSNR | 31.4219 dB |
+| 全 300 帧测试 PSNR | 30.2895 dB |
+| 299 动态帧测试 PSNR | 30.2857 dB |
+
+该版本仅提供重建指标和检查点，未验证逐帧压缩码流；记录 FPS 不代表完整播放速度。
+
+该运行使用原始共同内参的去畸变 COLMAP 相机，Trimming 和 VRheadset 的本项目最佳结果采用另一套相机标定及图像空间变换；Discussion 的本项目结果还使用训练视角颜色校正。首帧初始化和相机条件不完全相同，不能把 PSNR 差异直接归因于动态方法。MVS 点云生成包含测试相机，故测试视角几何并非严格未见。该结果是本机复现，不等同论文原表。
+
+配置、完整日志、逐帧输出及数据来源：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/external/recongs/discussion`；图像输入清单：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/external_inputs/discussion/manifest.json`。
+
+本机源码和配置的哈希及可用的 Git 差异：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/external_provenance/recongs`；运行使用的本机代码可能包含此前的修改。

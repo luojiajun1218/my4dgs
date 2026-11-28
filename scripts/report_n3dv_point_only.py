@@ -7,8 +7,8 @@ from statistics import mean
 SCENES = ('coffee_martini', 'cook_spinach', 'cut_roasted_beef', 'flame_salmon', 'flame_steak', 'sear_steak')
 MODES = ('baseline', 'depth0', 'depth1', 'depth2', 'depth3', 'depth4', 'depth5')
 KEYS = ('psnr', 'ssim', 'lpips', 'dynamic_kb', 'training_seconds')
-PREVIOUS = Path('output/experiments/n3dv_hierarchy_1_5_20261116_metadata/all_scenes_summary.json')
-SPEED_PREVIOUS = Path('output/experiments/n3dv_hierarchy_1_5_20261116_metadata/speed_summary.json')
+PREVIOUS = Path('output/depth0-5/metadata/n3dv_hierarchy_1_5_20261116_metadata/all_scenes_summary.json')
+SPEED_PREVIOUS = Path('output/depth0-5/metadata/n3dv_hierarchy_1_5_20261116_metadata/speed_summary.json')
 
 
 def write_new(path, text):
@@ -68,7 +68,7 @@ def aggregate(metadata, docs):
     lines += ['', '点运动优化步数、区域属性开关及历史 baseline 代码版本均存在差异，不应将结果单独归因于运动共享层级。训练时间跨日期和负载比较。', '', '测速结果：待运行。']
     write_new(docs / '20261117_n3dv_point_only_all_scenes_full300.md', '\n'.join(lines))
     write_new(metadata / 'all_scenes_summary.json', json.dumps({'scenes':data,'means':averages}, indent=2))
-    best = json.loads(Path('output/best/index.json').read_text())
+    best = json.loads(Path('output/comparison/historical_best_index_20261121.json').read_text())
     results=[]
     for scene in SCENES:
         r, b = data[scene]['depth0'], best.get(scene, {})

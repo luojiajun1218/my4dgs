@@ -1064,7 +1064,7 @@ class Module(BaseModule):
         cache = getattr(self, '_repair_temporal_cache', None)
         if cache is None or cache['frame'] != frame:
             lag = self.config.full_update.repair_temporal_lag
-            previous = self.datamodule.scene.train_dataset.get_frame_dataset(max(0, frame - lag))
+            previous = self.datamodule.get_train_dataset_for_frame(max(0, frame - lag))
             cache = self._repair_temporal_cache = dict(frame=frame, dataset=previous, weights={})
         name = Path(viewpoint.path).name
         if name not in cache['weights']:

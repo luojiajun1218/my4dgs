@@ -183,6 +183,10 @@ def validate_sequence_extension(checkpoint, current_data_config,
     old_trainer = _plain_config(checkpoint.get('rigid_tree_trainer_config', {}))
     current_data_config = _plain_config(current_data_config)
     current_trainer_config = _plain_config(current_trainer_config)
+    if isinstance(old_data, dict) and 'training_color_calibration' not in old_data:
+        old_data = {**old_data, 'training_color_calibration': ''}
+    if isinstance(current_data_config, dict) and 'training_color_calibration' not in current_data_config:
+        current_data_config = {**current_data_config, 'training_color_calibration': ''}
     old_frames = old_data.get('extra_dataset_kwargs', {}).get('num_frames')
     new_frames = current_data_config.get('extra_dataset_kwargs', {}).get('num_frames')
     if (any(isinstance(n, bool) or not isinstance(n, int) for n in (old_frames, new_frames)) or

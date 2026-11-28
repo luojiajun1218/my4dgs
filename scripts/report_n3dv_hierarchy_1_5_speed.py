@@ -14,7 +14,7 @@ def main(metadata, docs):
     for scene in SCENES:
         rows[scene] = {}
         for mode in MODES:
-            path = (Path('output/experiments/n3dv_speed_20261114') / f'baseline_{scene}.json'
+            path = (Path('output/baseline/metadata/n3dv_speed_20261114') / f'baseline_{scene}.json'
                     if mode == 'baseline' else metadata / f'{scene}_{mode}_fps.json')
             d = json.loads(path.read_text())
             if (Path(d['run']).resolve() != Path(summary['scenes'][scene][mode]['run']).resolve()

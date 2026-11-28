@@ -60,7 +60,7 @@ def scene_report(scene, audit, short_audit, docs):
 
 
 def aggregate(metadata, docs):
-    files={scene:(Path('output/experiments/cook_hierarchy_ablation_20261115_metadata/baseline_comparison_audit.json')
+    files={scene:(Path('output/depth0-5/metadata/cook_hierarchy_ablation_20261115_metadata/baseline_comparison_audit.json')
                   if scene=='cook_spinach' else metadata/f'{scene}_full_audit.json') for scene in SCENES}
     scenes={name:json.loads(path.read_text()) for name,path in files.items()}
     if any(item['dynamic_frames']!=299 or set(item['results'])!=set(MODES) for item in scenes.values()):
