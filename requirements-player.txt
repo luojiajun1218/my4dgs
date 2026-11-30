@@ -1,2 +1,0 @@
-# Optional desktop UI; install inside the existing ReConGS environment.
-dearpygui==2.3.1

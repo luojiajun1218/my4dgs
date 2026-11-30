@@ -280,7 +280,8 @@ def point_full_attribute_rate_terms(self, byte_price, *, include_scalar_counts=T
 @torch.no_grad()
 def regional_full_attribute_rate_terms(self, price):
     """Detached accounting for the same regional penalties used after Adam."""
-    occupied = torch.bincount(self.motion.owner, minlength=len(self.motion.parents)).gt(0)
+    occupied = (self.motion._occupied_nodes() if hasattr(self.motion, '_occupied_nodes')
+                else torch.bincount(self.motion.owner, minlength=len(self.motion.parents)).gt(0))
     fields = {}
     zero = self.motion.base_xyz.new_zeros(())
     for name, value in self.parameters.items():
@@ -316,58 +317,63 @@ def regional_full_attribute_gate_rate_terms(self, full, opacity, price, *, point
     weights = motion._path_weights(probabilities)
     selections = motion._region_selection_probabilities(probabilities, include_ancestors=False)
     paths, owner = motion.spatial_paths, motion.owner
+    n = len(owner)
     with torch.no_grad():
         nodes = len(motion.parents)
         node_cost = motion.base_xyz.new_zeros(nodes)
         point_symbols = {} if point_symbols is None else dict(point_symbols)
-        regional_symbols = {}
+        regional_flat = {}
+        point_plus_owner = {}
+        field_costs = []
+        storage_enabled = self.config.storage_loss_enabled
         for name in (*FIELDS, 'opacity'):
             value = self.parameters[name].detach()
             q = torch.round(value / self.steps[name])
-            regional_symbols[name] = q
             matrix = q.reshape(nodes, -1)
             multiplier = 1. if name == 'opacity' else self.config.point_dc_rate_scale
-            enabled = name == 'opacity' or self.config.storage_loss_enabled
+            enabled = name == 'opacity' or storage_enabled
             if enabled:
                 node_cost += matrix.ne(0).any(-1).to(node_cost) * raw_sparse_row_bytes(matrix.shape[1]) * multiplier
-            if name != 'opacity' and name not in point_symbols:
-                point_symbols[name] = torch.round(full.parameters[name].detach() / self.steps[name])
+            if name != 'opacity':
+                if name not in point_symbols:
+                    point_symbols[name] = torch.round(full.parameters[name].detach() / self.steps[name])
+                if storage_enabled:
+                    p_flat = point_symbols[name].reshape(n, -1)
+                    regional_flat[name] = matrix
+                    point_plus_owner[name] = p_flat + matrix[owner]
+                    field_costs.append((name, float(raw_sparse_row_bytes(matrix.shape[1]) *
+                                                    self.config.point_dc_rate_scale *
+                                                    full.point_rate_multiplier(name)), p_flat))
+            else:
+                regional_flat['opacity'] = q.reshape(nodes)
         alpha_step = opacity.step
-        alpha_ref = opacity.alpha_reference.detach()
-        alpha_q = torch.round(opacity.delta.detach() / alpha_step)
-        point_symbols['opacity'] = alpha_q
+        alpha_ref = opacity.alpha_reference.detach().reshape(n)
+        alpha_q = torch.round(opacity.delta.detach().reshape(n) / alpha_step)
         point_alpha = (alpha_ref + alpha_q * alpha_step).clamp(0., 1.)
-        current_logit = torch.logit(point_alpha.clamp(1e-6, 1-1e-6))
-        current_logit = current_logit + regional_symbols['opacity'][owner] * self.steps['opacity']
-        # The current point plus its owner is identical for every
-        # candidate path; only the proposed region differs.
-        point_plus_owner = {name: point_symbols[name] + regional_symbols[name][owner]
-                            for name in FIELDS} if self.config.storage_loss_enabled else {}
+        current_logit = torch.logit(point_alpha.clamp(1e-6, 1 - 1e-6))
+        reg_op_step = regional_flat['opacity'] * self.steps['opacity']
+        current_logit = current_logit + reg_op_step[owner]
+        alpha_q_active = alpha_q.ne(0)
+        owner_reg_op = reg_op_step[owner]
         candidates = []
         for node in paths.unbind(1):
-            cost = motion.base_xyz.new_zeros(len(owner))
-            for name in FIELDS:
-                if not self.config.storage_loss_enabled:
-                    continue
-                q = (point_plus_owner[name] - regional_symbols[name][node]).clamp(-32767, 32767)
-                width = q.numel() // len(q)
-                multiplier = self.config.point_dc_rate_scale * full.point_rate_multiplier(name)
-                cost += q.reshape(len(q), -1).ne(0).any(-1).to(cost) * raw_sparse_row_bytes(width) * multiplier
-            alpha_candidate = torch.sigmoid(current_logit - regional_symbols['opacity'][node] * self.steps['opacity'])
+            cost = motion.base_xyz.new_zeros(n)
+            for name, row_cost, _ in field_costs:
+                # For integers a, b: clamp(a - b, -32767, 32767) != 0 iff a != b.
+                active = point_plus_owner[name].ne(regional_flat[name][node]).any(-1)
+                cost.add_(active.to(cost), alpha=row_cost)
+            node_reg_op = reg_op_step[node]
+            same_op = node.eq(owner) | node_reg_op.eq(owner_reg_op)
+            alpha_candidate = torch.sigmoid(current_logit - node_reg_op)
             candidate_q = torch.round((alpha_candidate - alpha_ref) / alpha_step).clamp(-32767, 32767)
-            candidate_q = torch.where(node[:, None] == owner[:, None], alpha_q, candidate_q)
-            cost += candidate_q.reshape(len(owner), -1).ne(0).any(-1).to(cost) * 3
+            op_active = torch.where(same_op, alpha_q_active, candidate_q.ne(0))
+            cost.add_(op_active.to(cost), alpha=3.0)
             candidates.append(cost)
         point_costs = torch.stack(candidates, dim=1)
-        current = motion.base_xyz.new_zeros(len(owner))
-        for name in FIELDS:
-            q = point_symbols[name]
-            width = q.numel() // len(q)
-            multiplier = self.config.point_dc_rate_scale * full.point_rate_multiplier(name)
-            if self.config.storage_loss_enabled:
-                current += q.reshape(len(q), -1).ne(0).any(-1).to(current) * raw_sparse_row_bytes(width) * multiplier
-        current += alpha_q.reshape(len(owner), -1).ne(0).any(-1).to(current) * 3
-        occupied = torch.bincount(owner, minlength=nodes).gt(0)
+        current = alpha_q_active.to(node_cost) * 3.0
+        for _, row_cost, p_flat in field_costs:
+            current.add_(p_flat.ne(0).any(-1).to(current), alpha=row_cost)
+        occupied = motion._occupied_nodes() if hasattr(motion, '_occupied_nodes') else torch.bincount(owner, minlength=nodes).gt(0)
         hard = current.sum() + node_cost[occupied].sum()
     expected = (weights * point_costs).sum() + (selections * node_cost).sum()
     # Point and regional hard penalties are already accounted for elsewhere.
@@ -417,7 +423,8 @@ def motion_rate_terms(self, step, diagnostics=True):
     probabilities = self._frontier_probabilities()
     if step <= self.config.spatial_gate.gate_start_step or step > self.config.spatial_gate.freeze_step:
         probabilities = probabilities.detach()
-    rate_probabilities = self._rate_gate_probabilities(probabilities)
+    scale_is_one = self.config.spatial_gate.region_selection_rate_gradient_scale == 1.0
+    rate_probabilities = probabilities if scale_is_one else self._rate_gate_probabilities(probabilities)
     def support(value, scale, continuous=None):
         return sparse_block_support(value, scale, continuous=continuous,
             differentiable=self.config.differentiable_rate_support,
@@ -435,13 +442,19 @@ def motion_rate_terms(self, step, diagnostics=True):
     # is frozen, every point has exactly one selected node; all other
     # level terms have zero weight and need not be constructed.
     if not self.shared_discovery_active and (not self._shared_field_active or self.joint_training):
-        shared_t, shared_r = self._shared_motion()
+        if self.all_region_proposals:
+            shared_t, shared_r = rt[self.owner].detach(), rr[self.owner].detach()
+        elif self.regional_image_updates:
+            shared_t, shared_r = rt[self.owner], rr[self.owner]
+        else:
+            shared_t, shared_r = self._shared_motion()
         point_t = _quantized(self.gs_translation, gs_steps[:3])
         point_r = _quantized(self.gs_rotation, gs_steps[3:])
         total_t = (shared_t + point_t).detach()
         total_r = (shared_r + point_r).detach()
         weights = None if self._hard_gate_frozen else self._path_weights(probabilities)
-        rate_weights = None if self._hard_gate_frozen else self._path_weights(rate_probabilities)
+        rate_weights = (weights if scale_is_one or self._hard_gate_frozen
+                        else self._path_weights(rate_probabilities))
         nodes = ([self.owner] if self._hard_gate_frozen else
                  self.spatial_paths.unbind(1))
     else:
@@ -578,13 +591,18 @@ def motion_rate_terms(self, step, diagnostics=True):
         used = self._stored_region_support()
         target_t = self.gs_translation.detach() + shared_t.detach()
         target_r = self.gs_rotation.detach() + shared_r.detach()
+        rt_parent = rt[self.parents.clamp_min(0)].detach()
+        rr_parent = rr[self.parents.clamp_min(0)].detach()
+        observed_mask = self.observations.gt(0)
+        inv_extent = 1.0 / self.extent
+        depth_count = self.spatial_paths.shape[1]
+        gs_id_plus_1 = self._gs_id_lengths + 1
         for node in self.spatial_paths.unbind(1):
-            parent = self.parents[node]
-            error_t = target_t - rt[parent].detach() - local_rt[node]
-            error_r = target_r - rr[parent].detach() - local_rr[node]
-            mask = (~used[node] & self.observations.gt(0)).to(rt)
+            error_t = target_t - rt_parent[node] - local_rt[node]
+            error_r = target_r - rr_parent[node] - local_rr[node]
+            mask = (~used[node] & observed_mask).to(rt)
             candidate_relative = candidate_relative + (mask * (
-                (error_t / self.extent).abs().sum(-1) + error_r.abs().sum(-1))).mean() / self.spatial_paths.shape[1]
+                (error_t * inv_extent).abs().sum(-1) + error_r.abs().sum(-1))).mean() / depth_count
             if refine_closed:
                 # Fit unopened alternatives to the same residual byte objective
                 # that selects the frontier, rather than L1 alone. Targets and
@@ -592,8 +610,8 @@ def motion_rate_terms(self, step, diagnostics=True):
                 st, sr = support(error_t, gs_steps[:3]), support(error_r, gs_steps[3:])
                 cost = (self._codec_rate.costs(error_t / gs_steps[:3],
                             error_r / gs_steps[3:], st, sr, 1) if codec else
-                        raw_motion_block_bytes(st, sr, self._gs_id_lengths + 1))
-                candidate_bytes = candidate_bytes + (mask * cost).sum() / self.spatial_paths.shape[1]
+                        raw_motion_block_bytes(st, sr, gs_id_plus_1))
+                candidate_bytes = candidate_bytes + (mask * cost).sum() / depth_count
         if refine_closed:
             # Charge each candidate block once, not once per member. Opening
             # a region must save enough point bytes to pay for its predictor.

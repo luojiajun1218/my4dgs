@@ -110,10 +110,11 @@ def _capacity(stream, first_count, last_frame):
     return capacity
 
 
-def _check_player_state(player):
-    """Compare GPU renderer inputs with the player's decoded CPU reference."""
+def _check_player_state(player, expected=None):
+    """Compare GPU renderer inputs with the decoded CPU reference."""
     actual = player.capture_raw()
-    expected = player._portable_raw
+    if expected is None:
+        expected = player._portable_raw
     for name in RAW_FIELDS:
         if actual[name].shape != expected[name].shape or not bool(torch.isfinite(actual[name]).all()):
             raise ValueError(f'Invalid GPU {name} at frame {player.frame}')
@@ -146,8 +147,9 @@ def benchmark(run, last_frame, warmups, renders, rounds):
     if expected_size is not None and tuple(view.image.shape) != (3, expected_size[1], expected_size[0]):
         raise ValueError('Loaded camera image does not match the configured resolution')
 
-    # Advance outside the timed region, then time only rendering each decoded frame.
-    player = GPUStream(state, raw, capacity=capacity)
+    # Advance outside the timed region (with CPU verification) to check every
+    # decoded frame and time only rendering each decoded frame.
+    player = GPUStream(state, raw, capacity=capacity, verify_cpu=True)
     render_rows = []
     for frame in range(last_frame + 1):
         if frame:
@@ -163,15 +165,16 @@ def benchmark(run, last_frame, warmups, renders, rounds):
         torch.cuda.synchronize()
         seconds = time.perf_counter() - start
         render_rows.append(dict(frame=frame, seconds=seconds, fps=renders / seconds))
+    final_expected_raw = player._portable_raw
     module.renderer.gaussians = module.gaussians
     del player
     _check_gpu_exclusive()
 
-    # GPUStream.advance_frame reads and decodes packets and updates GPU state.
+    # GPUStream.advance_frame reads and decodes packets and updates GPU state incrementally.
     playback_rows = []
     for repeat in range(rounds):
         _check_gpu_exclusive()
-        player = GPUStream(state, raw, capacity=capacity)
+        player = GPUStream(state, raw, capacity=capacity, verify_cpu=False)
         module.renderer.gaussians = player.view
         for _ in range(warmups):
             module.forward(view)['render'].clamp(0., 1.)
@@ -182,7 +185,7 @@ def benchmark(run, last_frame, warmups, renders, rounds):
             module.forward(view)['render'].clamp(0., 1.)
         torch.cuda.synchronize()
         seconds = time.perf_counter() - start
-        _check_player_state(player)
+        _check_player_state(player, expected=final_expected_raw)
         _check_gpu_exclusive()
         playback_rows.append(dict(round=repeat, seconds=seconds, fps=last_frame / seconds))
         module.renderer.gaussians = module.gaussians

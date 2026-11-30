@@ -152,10 +152,20 @@ class RegionalMotionAttributes(nn.Module):
         return rt * active[:, None], rr * active[:, None]
 
     def predictions(self, motion, hard=False):
+        cache = getattr(motion, '_step_cache', None) if not hard else None
+        if cache is not None:
+            key = ('regional_pred', motion.relative_regions, torch.is_grad_enabled(),
+                   motion.region_translation._version, motion.region_rotation._version)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
         if not motion.relative_regions:
             quantize = _integer if hard else _quantized
-            return (quantize(motion.region_translation, motion.steps[:3]),
-                    quantize(motion.region_rotation, motion.steps[3:]))
+            result = (quantize(motion.region_translation, motion.steps[:3]),
+                      quantize(motion.region_rotation, motion.steps[3:]))
+            if cache is not None:
+                cache[key] = result
+            return result
         result = []
         for parameter, step in ((motion.region_translation, motion.steps[:3]),
                                 (motion.region_rotation, motion.steps[3:])):
@@ -166,11 +176,16 @@ class RegionalMotionAttributes(nn.Module):
             symbols = torch.cat((torch.zeros_like(symbols[:1]), symbols[1:]))
             total = spatial_accumulate(symbols, motion.parents)
             result.append(total if hard else total * step)
-        return tuple(result)
+        result = tuple(result)
+        if cache is not None:
+            cache[key] = result
+        return result
 
     def stored_support(self, motion):
         """Relative packets retain the selected frontier and its ancestors."""
-        active = torch.bincount(motion.owner, minlength=len(motion.parents)).gt(0)
+        occupied = motion._occupied_nodes() if hasattr(motion, '_occupied_nodes') else torch.bincount(
+            motion.owner, minlength=len(motion.parents)).gt(0)
+        active = occupied.clone()
         if motion.relative_regions:
             # The histogram already identifies every occupied node. Sorting
             # all GS owners again is unnecessary, especially at a fixed cut.
@@ -469,9 +484,13 @@ class RegionalAttributesUpdate:
         self.parameters = {k: nn.Parameter(v) for k, v in template.items()}
         self.rates = dict(logscale=gaussian.scaling_lr, sh_dc=gaussian.feature_lr,
                           sh_rest=gaussian.feature_lr/20, opacity=opacity.learning_rate)
+        self._groups = {}
+        self._groups_optimizer = motion.optimizer
         for name, value in self.parameters.items():
-            motion.optimizer.add_param_group(dict(params=[value], name='early_regional_full_'+name,
-                lr=self.rates[name], betas=(.9, .999), eps=1e-8))
+            group = dict(params=[value], name='early_regional_full_'+name,
+                lr=self.rates[name], betas=(.9, .999), eps=1e-8)
+            motion.optimizer.add_param_group(group)
+            self._groups[name] = motion.optimizer.param_groups[-1]
 
     def prepare(self, step, ratio):
         factor = ratio ** min(max((step-101)/199, 0.), 1.)
@@ -482,7 +501,17 @@ class RegionalAttributesUpdate:
             self.group(name)['lr'] = self.rates[name]*factor
 
     def group(self, name):
-        return next(x for x in self.motion.optimizer.param_groups if x.get('name') == 'early_regional_full_'+name)
+        optimizer = self.motion.optimizer
+        cached = getattr(self, '_groups', None)
+        if cached is not None and getattr(self, '_groups_optimizer', None) is optimizer and name in cached:
+            return cached[name]
+        group = next(x for x in optimizer.param_groups if x.get('name') == 'early_regional_full_'+name)
+        if cached is not None:
+            if getattr(self, '_groups_optimizer', None) is not optimizer:
+                cached.clear()
+                self._groups_optimizer = optimizer
+            cached[name] = group
+        return group
 
     def reachable_gate_mask(self):
         paths = self.motion.spatial_paths
@@ -531,7 +560,13 @@ class RegionalAttributesUpdate:
             weights = gate_weights if gate_weights is not None else self.gate_image_weights()
             candidate = torch.round(parameter.detach() / self.steps[name]) * self.steps[name]
             dimensions = (1,) * (parameter.ndim - 1)
-            soft = (weights.reshape(*weights.shape, *dimensions) * candidate[motion.spatial_paths]).sum(1)
+            paths = motion.spatial_paths
+            w = weights.reshape(*weights.shape, *dimensions)
+            # Accumulate per depth level to avoid materializing an [N, depth, *dims]
+            # intermediate (e.g. [160k, 5, 3, 3] for sh_rest).
+            soft = w[:, 0] * candidate[paths[:, 0]]
+            for lvl in range(1, paths.shape[1]):
+                soft = soft + w[:, lvl] * candidate[paths[:, lvl]]
             # The actual image keeps the hard cut. Only the gate gets the
             # alternative-path image derivative; attribute Jacobians stay hard.
             return _HardForwardGateProxy.apply(hard, soft)
@@ -564,6 +599,8 @@ class RegionalAttributesUpdate:
     def rebase_points(self, previous_owner, full, opacity):
         """Keep point attributes stable when the motion cut changes ownership."""
         owner = self.motion.owner
+        if previous_owner is owner:
+            return
         changed = previous_owner.ne(owner)
         # If the hard cut is unchanged, rebasing would write the original
         # values back to every row.
@@ -604,7 +641,8 @@ class RegionalAttributesUpdate:
     def after_step(self, step, price):
         if step < 101:
             return
-        active_nodes = torch.bincount(self.motion.owner, minlength=len(self.motion.parents)).gt(0)
+        active_nodes = (self.motion._occupied_nodes() if hasattr(self.motion, '_occupied_nodes')
+                        else torch.bincount(self.motion.owner, minlength=len(self.motion.parents)).gt(0))
         for name, value in self.parameters.items():
             value.clamp_(-32767*self.steps[name], 32767*self.steps[name])
             if name != 'opacity' and not self.config.storage_loss_enabled:

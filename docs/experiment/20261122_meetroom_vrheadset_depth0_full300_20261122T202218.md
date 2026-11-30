@@ -2,7 +2,7 @@
 
 ## 核心思路与实现
 
-沿用 N3DV depth0–5 消融方案和本场景保存的首帧。逐点运动对照；禁用区域运动、gate 和区域属性，逐点平移更新 200 步，旋转和属性后 100 步更新。 逐帧代码分别为 `pipeline/per_frame_point_only.py` 和 `pipeline/per_frame_hierarchy_ablation.py`，运行时通过环境变量选择；未更改训练机制。配置：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/configs/vrheadset_depth0.yaml`；输出：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/vrheadset/depth0/meetroom_vrheadset_depth0_full300_20261122T202218/20261122T214953_7239b3`。
+沿用 N3DV depth0–5 消融方案和本场景保存的首帧。逐点运动对照；禁用区域运动、gate 和区域属性，逐点平移更新 200 步，旋转和属性后 100 步更新。 逐帧代码分别为 `pipeline/per_frame_point_only.py` 和 `pipeline/per_frame_hierarchy_ablation.py`，运行时通过环境变量选择；未更改训练机制。配置：`/home/gamer-02/Documents/DeepLearning/my4dgs/data/meetroom/legacy_ablation_20261122/meetroom_depth0-5_300frames_20261122T202218/configs/vrheadset_depth0.yaml`；输出：`/home/gamer-02/Documents/DeepLearning/my4dgs/output/depth0-5/vrheadset/depth0/meetroom_vrheadset_depth0_full300_20261122T202218/20261122T214953_7239b3`。
 
 ## 结果与分析
 

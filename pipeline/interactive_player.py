@@ -337,6 +337,7 @@ class SequenceRenderer:
         self.loaded_frame = None
         self.upload_ms = 0.
         self.warmed_shapes = set()
+        self._rgba_buffer = None
         raw = sequence.cache[0].raw
         preset = sequence.presets.get(camera_name, next(iter(sequence.presets.values())))
         self.camera = OrbitCamera(preset, raw['xyz'])
@@ -346,7 +347,7 @@ class SequenceRenderer:
         if self.loaded_frame == frame:
             return
         start = time.perf_counter()
-        gpu_raw = {name: value.to(self.device) for name, value in raw.items()}
+        gpu_raw = {name: value.to(self.device, non_blocking=True) for name, value in raw.items()}
         self.renderer.gaussians = _ActivatedView(gpu_raw)
         torch.cuda.synchronize()
         self.upload_ms = (time.perf_counter() - start) * 1000
@@ -362,14 +363,16 @@ class SequenceRenderer:
             for _ in range(3):
                 self.renderer(viewpoint, self.background)['render'].clamp(0, 1)
             self.warmed_shapes.add((width, height))
-        torch.cuda.synchronize()
+            torch.cuda.synchronize()
         start = time.perf_counter()
         image = self.renderer(viewpoint, self.background)['render'].clamp(0, 1)
         torch.cuda.synchronize()
         render_ms = (time.perf_counter()-start)*1000
         start = time.perf_counter()
         rgb = image.permute(1, 2, 0).contiguous().cpu().numpy()
-        rgba = np.ones((height, width, 4), dtype=np.float32)
+        if self._rgba_buffer is None or self._rgba_buffer.shape != (height, width, 4):
+            self._rgba_buffer = np.ones((height, width, 4), dtype=np.float32)
+        rgba = self._rgba_buffer
         rgba[:, :, :3] = rgb
         return rgba, dict(render_ms=render_ms, render_fps=1000/max(render_ms, 1e-6),
             upload_ms=self.upload_ms, readback_ms=(time.perf_counter()-start)*1000,

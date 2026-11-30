@@ -154,11 +154,13 @@ class PerFrameTraining:
         context.opacity_update.delta.requires_grad_(step >= 101)
         if step <= 100:
             context.opacity_update.delta.grad = None
-        self._early_attach_opacity()
+        if not any(group.get('name') == 'early_old_opacity' for group in context.motion.optimizer.param_groups):
+            self._early_attach_opacity()
         for group in context.motion.optimizer.param_groups:
             if group.get('name') == 'early_old_opacity':
                 group['lr'] = context.opacity_update.config.learning_rate * (
                     context.motion._motion_lr_factor(step) if context.config.opacity_update.decay_with_motion else 1.)
+                break
         context.full_update_prepare_step(step)
 
     @torch.no_grad()
@@ -201,14 +203,16 @@ class PerFrameTraining:
                 reachable_nonzero=int((reachable & gradient.ne(0)).sum()),
                 reachable_towards_switch=int((reachable & (gradient * logits).gt(0)).sum()),
                 reachable_within_one=int((reachable & logits.abs().lt(1.)).sum())))
-        previous_owner = context.motion.owner.detach().clone() if rebase else None
+        previous_owner = context.motion.owner if rebase else None
         edits = context.motion.optimizer_step()
         context.birth_control['tree_edit_count'] = context.birth_control.get('tree_edit_count', 0) + len(edits)
         if rebase:
-            regional.rebase_points(previous_owner, context.full_attribute_update, context.opacity_update)
+            if previous_owner is not context.motion.owner:
+                regional.rebase_points(previous_owner, context.full_attribute_update, context.opacity_update)
             if step in (context.config.rigid_tree.spatial_gate.joint_gate_start_step, 151, 165, 180):
+                changed = 0 if previous_owner is context.motion.owner else int(previous_owner.ne(context.motion.owner).sum())
                 context.birth_control.setdefault('attribute_gate_rebase_checks', []).append(dict(
-                    step=step, changed_points=int(previous_owner.ne(context.motion.owner).sum())))
+                    step=step, changed_points=changed))
         context.full_update_after_step(step)
         if step >= 101:
             self._early_sync_opacity_state()
@@ -232,7 +236,6 @@ class PerFrameTraining:
                 population_screening=False, colour_initialization=None, reference_distance=None,
                 storage_loss=dict(units='surrogate bytes; not compressed bytes', enabled=False))
             self._plan_record_stage(step, 'regional_repair_200', old_only=True)
-            context.full_update_finish_pose_attributes()
             self._plan_finish()
 
     def frame_plan_training_views(self, step, count):

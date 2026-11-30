@@ -410,10 +410,16 @@ class MotionBase(nn.Module):
 
     @property
     def steps(self):
-        """Regional translation/rotation quantization steps."""
+        """Regional translation/rotation quantization steps (cached per frame/config)."""
+        key = (self.base_xyz.device, self.base_xyz.dtype, self.extent,
+               self.config.motion_xyz_step_extent, self.config.motion_rotation_step_rad)
+        cached = getattr(self, '_cached_steps', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         from .regional_attributes_update import RegionalMotionAttributes
-        return RegionalMotionAttributes.quantization_steps(self.base_xyz, self.config, self.extent)
-
+        value = RegionalMotionAttributes.quantization_steps(self.base_xyz, self.config, self.extent)
+        self._cached_steps = (key, value)
+        return value
 
     @property
     def gs_translation(self):
@@ -425,8 +431,15 @@ class MotionBase(nn.Module):
 
     @property
     def gs_steps(self):
+        key = (self.base_xyz.device, self.base_xyz.dtype, self.extent,
+               self.config.gs_xyz_step_extent, self.config.gs_rotation_step_rad)
+        cached = getattr(self, '_cached_gs_steps', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         from .residual_gs_attributes_update import ResidualGSMotionAttributes
-        return ResidualGSMotionAttributes.quantization_steps(self.base_xyz, self.config, self.extent)
+        value = ResidualGSMotionAttributes.quantization_steps(self.base_xyz, self.config, self.extent)
+        self._cached_gs_steps = (key, value)
+        return value
 
 
     @property

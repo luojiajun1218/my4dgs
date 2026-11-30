@@ -67,6 +67,7 @@ class ModuleConfig(BaseModuleConfig):
     sh_degree: int = 3
     random_background: bool = False
     lambda_dssim: float = 0.2
+    rmse_mix: float = 0.0
     lambda_deform: float = 1.0
     noise_scale: Optional[float] = 0.01
     saving_gs_steps: List[int] = field(default_factory=lambda: [5000])
@@ -150,7 +151,13 @@ class Module(BaseModule):
         image = package['render']
         loss_rgb = l1_loss(image, viewpoint.image)
         loss_dssim = 1. - ssim(image, viewpoint.image)
-        loss = (1. - self.config.lambda_dssim) * loss_rgb + self.config.lambda_dssim * loss_dssim
+        loss_base = (1. - self.config.lambda_dssim) * loss_rgb + self.config.lambda_dssim * loss_dssim
+        if self.config.rmse_mix > 0.0:
+            mse = (image - viewpoint.image).square().mean()
+            loss_rmse = mse / (mse.add(1e-8).sqrt() + 1e-4)
+            loss = (1. - self.config.rmse_mix) * loss_base + self.config.rmse_mix * loss_rmse
+        else:
+            loss = loss_base
         metrics = {'loss/rgb': loss_rgb, 'loss/dssim': loss_dssim,
                    'psnr': psnr(image.unsqueeze(0), viewpoint.image.unsqueeze(0)).mean().double(),
                    'gs': self.renderer.gaussians.get_xyz.shape[0]}

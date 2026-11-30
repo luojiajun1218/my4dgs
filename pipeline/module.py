@@ -58,8 +58,17 @@ class _FrameCameraViews(Mapping):
         self.views = views
         self.device = device
         self.cache_on_device = cache_on_device
+        self._is_cuda = torch.device(device).type == 'cuda' and torch.cuda.is_available()
         if cache_on_device:
             self.views = {name: view.to(device) for name, view in views.items()}
+        elif self._is_cuda:
+            for view in self.views.values():
+                image = getattr(view, 'image', None)
+                if torch.is_tensor(image) and image.device.type == 'cpu' and not image.is_pinned():
+                    try:
+                        view.image = image.pin_memory()
+                    except RuntimeError:
+                        pass
 
     def __iter__(self):
         return iter(self.views)
@@ -69,7 +78,22 @@ class _FrameCameraViews(Mapping):
 
     def __getitem__(self, name):
         view = self.views[name]
-        return view if self.cache_on_device else view.to(self.device)
+        if self.cache_on_device:
+            return view
+        if self._is_cuda:
+            try:
+                moved = view.to(self.device, True)
+            except TypeError:
+                moved = view.to(self.device)
+        else:
+            moved = view.to(self.device)
+        source = getattr(view, 'image', None)
+        if torch.is_tensor(source):
+            try:
+                moved._ssim_cache_source = source
+            except (AttributeError, TypeError):
+                pass
+        return moved
 
     def metadata_items(self):
         return self.views.items()
@@ -651,12 +675,17 @@ class Module(BaseModule):
         self.renderer.gaussians = self.gaussians
         version = ckpt.get('rigid_tree_version')
         if version is None:
-            if self.trainer.config.num_init_steps != 15_000:
+            allow_custom = bool(getattr(self.trainer.config, 'allow_custom_init_steps', False))
+            expected_init_steps = int(self.trainer.config.num_init_steps) if allow_custom else 15_000
+            if not allow_custom and self.trainer.config.num_init_steps != 15_000:
                 raise ValueError(
                     'Native first-frame training protocol requires exactly 15000 steps')
-            if self.current_frame != 0 or ckpt['global_step'] != 15_000:
+            if expected_init_steps <= 0:
                 raise ValueError(
-                    'Only a completed 15000-step native first-frame checkpoint can bootstrap this method')
+                    'Native first-frame training protocol requires positive num_init_steps')
+            if self.current_frame != 0 or ckpt['global_step'] != expected_init_steps:
+                raise ValueError(
+                    f'Only a completed {expected_init_steps}-step native first-frame checkpoint can bootstrap this method')
             self.initial_reference = prune_native_initial_gaussians(
                 self.gaussians, self.config.initial_opacity_threshold)
             self.reference_count = self.initial_reference['retained_count']
@@ -950,6 +979,8 @@ class Module(BaseModule):
     def forward(self, viewpoint, training=False, old_only=False, proposal_only=False,
                 predictor_only=False):
         auxiliary = proposal_only or predictor_only
+        if not training and not auxiliary and self.frame_finalized and not self.frame_prepared:
+            return self.renderer(viewpoint, self.background)
         if (proposal_only and predictor_only) or (auxiliary and (
                 not training or not self.frame_prepared or self.motion_committed)):
             raise ValueError('Auxiliary render is only available during motion training')
@@ -1152,8 +1183,16 @@ class Module(BaseModule):
                 raise ValueError('Residual birth needs at least three training cameras')
             fitting = validation = tuple(names)
             expected = getattr(data_config, 'expected_image_size', None)
-            views = {name: _collate_single_view([dataset[index]], expected)
-                     for name, index in ordered}
+            if len(ordered) >= 4:
+                from concurrent.futures import ThreadPoolExecutor
+                def _load(pair):
+                    name, index = pair
+                    return name, _collate_single_view([dataset[index]], expected)
+                with ThreadPoolExecutor(max_workers=min(4, len(ordered))) as pool:
+                    views = dict(pool.map(_load, ordered))
+            else:
+                views = {name: _collate_single_view([dataset[index]], expected)
+                         for name, index in ordered}
             trainer = getattr(self, 'trainer', None)
             cache_on_device = getattr(getattr(trainer, 'config', None), 'cache_data_on_device', True)
             self._transaction_views = _FrameCameraViews(views, self.device, cache_on_device)

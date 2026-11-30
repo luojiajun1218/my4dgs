@@ -53,6 +53,7 @@ def _validate_extension_frame_coverage(items, requested):
 class TrainerConfig(BaseTrainerConfig):
     cache_data_on_device: bool = True
     num_init_steps: int = 15000
+    allow_custom_init_steps: bool = False
     saving_ckpt_steps: List[int] = field(default_factory=lambda: [100, 200])
     saving_ckpt_frames: Optional[List[int]] = field(default_factory=lambda: [
         1, 29, 49, 63, 99, 149, 199, 249, 299])
@@ -520,7 +521,7 @@ class Trainer(BaseTrainer):
         Trainer._assert_frame_step_budget(self)
         frame = self.current_frame
         started = time.perf_counter()
-        fetcher = self._make_fetcher()
+        fetcher = None
         self._resume_fetcher(fetcher)
         starting_step = self.global_step
         train_loss = 0.0

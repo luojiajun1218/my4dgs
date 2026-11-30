@@ -261,8 +261,27 @@ class SpatialMotionTraining(SpatialGateController, MotionBase):
     def _regional_predictions(self, hard=False):
         return self.regional_motion.predictions(self, hard=hard)
 
+    def _occupied_nodes(self):
+        """Cached boolean mask of nodes currently owning at least one GS."""
+        owner = self.owner
+        version = owner._version
+        cached = getattr(self, '_cached_occupied_nodes', None)
+        if cached is not None and cached[0] is owner and cached[1] == version and cached[2] == len(self.parents):
+            return cached[3]
+        occupied = torch.bincount(owner, minlength=len(self.parents)).gt(0)
+        self._cached_occupied_nodes = (owner, version, len(self.parents), occupied)
+        return occupied
+
     def _stored_region_support(self):
-        return self.regional_motion.stored_support(self)
+        owner = self.owner
+        version = owner._version
+        key = (version, len(self.parents), self.relative_regions)
+        cached = getattr(self, '_cached_stored_support', None)
+        if cached is not None and cached[0] is owner and cached[1] == key:
+            return cached[2]
+        support = self.regional_motion.stored_support(self)
+        self._cached_stored_support = (owner, key, support)
+        return support
 
     @torch.no_grad()
     def enable_relative_regions(self, *, inherit_unused=False):
@@ -760,11 +779,20 @@ class SpatialMotionTraining(SpatialGateController, MotionBase):
     @torch.no_grad()
     def _select_frontier(self, freeze=True, full_motion=None, preserve_remainder=False):
         if self.config.spatial_gate.frame_training_plan:
-            before = tuple(value.clone() for value in self._full_motion_symbols())
-            new_open, new_owner = self._region_gate_frontier()
+            new_open = self._gate_probabilities().ge(.5)
+            new_open[0] = True
+            gate_diff = new_open.ne(self.opened)
+            if not bool(gate_diff.any()):
+                self._hard_gate_frozen = freeze
+                self.flat_region_diagnostics.setdefault('reference_changes', []).append(
+                    dict(step=self.last_step, changed_gaussians=0,
+                         preserved_total_motion=not self.shared_discovery_active))
+                return []
+            changes = torch.where(gate_diff)[0]
+            new_owner = spatial_owner(self.spatial_paths, new_open)
             count = int(new_owner.ne(self.owner).sum())
-            changes = torch.where(new_open.ne(self.opened))[0]
             if not self.shared_discovery_active and count:
+                before = tuple(value.clone() for value in self._full_motion_symbols())
                 self._recode_owner(new_owner, preserve_remainder=True)
                 after = self._full_motion_symbols()
                 if not all(torch.equal(a, b) for a, b in zip(before, after)):
@@ -1092,14 +1120,32 @@ class SpatialMotionTraining(SpatialGateController, MotionBase):
     @torch.no_grad()
     def decoded_survivor_pose(self):
         """CPU decoder-exact old pose without encoding or advancing state."""
+        key = (
+            id(self.frame_reference_state),
+            self.frame_index,
+            self.extent,
+            self.relative_regions,
+            self.owner, self.owner._version,
+            self.opened, self.opened._version,
+            self.previous_rows, self.previous_rows._version,
+            self.region_translation, self.region_translation._version,
+            self.region_rotation, self.region_rotation._version,
+            self.gs_translation, self.gs_translation._version,
+            self.gs_rotation, self.gs_rotation._version,
+        )
+        cached = getattr(self, '_cached_decoded_survivor_pose', None)
+        if cached is not None and all(a is b if torch.is_tensor(a) else a == b for a, b in zip(cached[0], key)):
+            return cached[1]
         from .frame_stream_format import (compose_decoded_survivors)
         rt, rr, gt, gr = self._values(hard=True)
-        return compose_decoded_survivors(self.frame_reference_state,self.extent,
+        pose = compose_decoded_survivors(self.frame_reference_state,self.extent,
             self.previous_rows,self.owner,self.parents,rt,rr,gt,gr,
             self.config.motion_xyz_step_extent,self.config.motion_rotation_step_rad,
             gs_translation_step_extent=self.config.gs_xyz_step_extent,
             gs_rotation_step_rad=self.config.gs_rotation_step_rad,
             spatial_open=self.opened,spatial_relative=self.relative_regions)
+        self._cached_decoded_survivor_pose = (key, pose)
+        return pose
 
     def export_motion(self, path, inherit_birth_rotation=False, birth_pose_steps=None):
         from .frame_stream_encode import (encode_motion)

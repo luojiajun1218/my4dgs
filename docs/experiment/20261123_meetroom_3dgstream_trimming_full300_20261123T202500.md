@@ -4,6 +4,6 @@
 
 动态帧平均 PSNR 26.4802 dB，含首帧全 300 帧 26.4684 dB。逐动态帧 NTC 和新增高斯文件 8017.71 KB，首帧 PLY 9615.95 KB；第 60 动态帧训练中曾冻结；排除该帧后其余 298 帧平均训练 7.11 秒/帧；已解码渲染 / 完整播放 356.44 / 85.08 FPS。回放与训练保存图像的最大 MAE 为 0.000981。
 
-存储是原生文件实测，不含完整中间 PLY，并非论文压缩码率。完整播放包含读取、解码、更新和渲染，文件缓存已预热，不含显示。结果和日志：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_3dgstream_4dgc_300frames_20261123T202500/3dgstream/trimming`。
+存储是原生文件实测，不含完整中间 PLY，并非论文压缩码率。完整播放包含读取、解码、更新和渲染，文件缓存已预热，不含显示。结果和日志：`/home/gamer-02/Documents/DeepLearning/my4dgs/output/meetroom/comparison/3dgstream_4dgc_20261123T202500/3dgstream/trimming`。
 
 补充核验：在本次原始去畸变图像和原始相机口径下，首帧回放 PSNR 为 22.9516 dB，动态帧平均为 26.4802 dB；首帧与动态阶段使用的图像和相机处理和所选首帧训练条件不完全一致，可能影响测量结果，不能将差距直接归因于运动方法。

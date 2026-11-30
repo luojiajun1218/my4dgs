@@ -2,7 +2,7 @@
 
 ## 核心思路与实现
 
-沿用 N3DV depth0–5 消融方案和本场景保存的首帧。候选空间树固定使用 depth5，每帧冻结 gate；前 100 步优化区域运动，后 100 步优化区域运动、逐点残差和属性。 逐帧代码分别为 `pipeline/per_frame_point_only.py` 和 `pipeline/per_frame_hierarchy_ablation.py`，运行时通过环境变量选择；未更改训练机制。配置：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/configs/discussion_depth5.yaml`；输出：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/discussion/depth5/meetroom_discussion_depth5_full300_20261122T202218/20261123T103426_30d7c6`。
+沿用 N3DV depth0–5 消融方案和本场景保存的首帧。候选空间树固定使用 depth5，每帧冻结 gate；前 100 步优化区域运动，后 100 步优化区域运动、逐点残差和属性。 逐帧代码分别为 `pipeline/per_frame_point_only.py` 和 `pipeline/per_frame_hierarchy_ablation.py`，运行时通过环境变量选择；未更改训练机制。配置：`/home/gamer-02/Documents/DeepLearning/my4dgs/data/meetroom/legacy_ablation_20261122/meetroom_depth0-5_300frames_20261122T202218/configs/discussion_depth5.yaml`；输出：`/home/gamer-02/Documents/DeepLearning/my4dgs/output/depth0-5/discussion/depth5/meetroom_discussion_depth5_full300_20261122T202218/20261123T103426_30d7c6`。
 
 ## 结果与分析
 

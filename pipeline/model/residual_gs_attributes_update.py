@@ -168,9 +168,24 @@ class ResidualAppearanceAttributes:
         _check_reference(reference)
         self.parameters = {name: nn.Parameter(torch.zeros_like(reference[name])) for name in FIELDS}
         self._initial_zero_versions = {name: value._version for name, value in self.parameters.items()}
+        self._groups = {}
+        self._groups_optimizer = optimizer
         for name, rate in zip(FIELDS, rates):
             optimizer.add_param_group(dict(params=[self.parameters[name]], name='early_full_' + name,
                                            lr=rate, betas=(.9, .999), eps=1e-8))
+            self._groups[name] = optimizer.param_groups[-1]
+
+    def _group(self, optimizer, name):
+        cached = getattr(self, '_groups', None)
+        if cached is not None and getattr(self, '_groups_optimizer', None) is optimizer and name in cached:
+            return cached[name]
+        group = next(g for g in optimizer.param_groups if g.get('name') == 'early_full_' + name)
+        if cached is not None:
+            if getattr(self, '_groups_optimizer', None) is not optimizer:
+                cached.clear()
+                self._groups_optimizer = optimizer
+            cached[name] = group
+        return group
 
     def apply(self, reference):
         result = {}
@@ -218,7 +233,7 @@ class ResidualAppearanceAttributes:
             state = optimizer.state.get(parameter, {})
             if 'exp_avg_sq' not in state:
                 continue
-            group = next(g for g in optimizer.param_groups if g.get('name') == 'early_full_' + name)
+            group = self._group(optimizer, name)
             lr = group['lr']
             if lr <= 0:
                 continue

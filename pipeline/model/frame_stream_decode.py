@@ -352,10 +352,7 @@ def decode_motion(payload, prior_state, *, gpu_reference=None, gpu_capture=None,
     _validate_state(prior_state)
     sparse_sections = {}
     payload = uncompressed_motion_packet(payload, sparse_sections=sparse_sections)
-    if len(payload) < 4 + 32 + CHECKSUM_BYTES:
-        raise ValueError('Truncated rigid motion stream')
-    if hashlib.sha256(payload[:-CHECKSUM_BYTES]).digest()[:CHECKSUM_BYTES] != payload[-CHECKSUM_BYTES:]:
-        raise ValueError('Rigid motion stream checksum mismatch')
+    # uncompressed_motion_packet already verified the raw length and trailing SHA-256 checksum.
     reader = _Reader(payload[:-CHECKSUM_BYTES])
     stream_magic = bytes(reader.take(4))
     if stream_magic not in RAW_MAGICS:
@@ -953,6 +950,36 @@ def decode_full_attribute_delta(packet, reference, *, frame_index, color_only_bu
         gpu_reference=gpu_reference, gpu_capture=gpu_capture)
 
 
+def _parse_sparse_zigzag_byteplane(body, count, rest):
+    """Decode FUA3 planar body directly into per-field sparse (indices, int16 values)."""
+    reader = _IntegerReader(body)
+    parsed = []
+    for width in (3, 3, 3 * rest):
+        active = struct.unpack('<I', reader.take(4))[0]
+        if active > count or (width == 0 and active):
+            raise ValueError('Invalid full attribute sparse row count')
+        gaps = _read_unsigned_values(reader, active).astype(np.uint64)
+        if bool((gaps == 0).any()) or (active and int(gaps.sum()) > count):
+            raise ValueError('Invalid full attribute row gaps')
+        indices = np.cumsum(gaps, dtype=np.uint64).astype(np.int64) - 1 if active else np.empty(0, dtype=np.int64)
+        components = active * width
+        source = reader.take(components * 2)
+        if active:
+            plane = np.frombuffer(source, dtype=np.uint8)
+            low = plane[:components].astype(np.uint16)
+            high = plane[components:].astype(np.uint16)
+            words = (low | (high << 8)).astype(np.int32)
+            values = ((words >> 1) ^ -(words & 1)).astype('<i2').reshape(active, width)
+            if bool((values == -32768).any()) or bool((~np.any(values != 0, axis=1)).any()):
+                raise ValueError('Invalid full attribute sparse symbols')
+        else:
+            values = np.empty((0, width), dtype='<i2')
+        parsed.append((active, indices, values))
+    if reader.remaining:
+        raise ValueError('Trailing full attribute sparse data')
+    return parsed
+
+
 def _decode_full_attribute_delta(packet, reference, *, frame_index, color_only_budget=None,
                                  allowed_fields=('sh_dc',), device='cpu',
                                  gpu_reference=None, gpu_capture=None,
@@ -991,36 +1018,24 @@ def _decode_full_attribute_delta(packet, reference, *, frame_index, color_only_b
     prefix = HEADER.pack(magic, frame, rows, coeff, *steps, length, prior, 0)
     if zlib.crc32(prefix + body) != checksum:
         raise ValueError('Full attribute checksum mismatch')
-    body = _sparse_zigzag_byteplane(body, count, rest, inverse=True)
+    parsed_fields = _parse_sparse_zigzag_byteplane(body, count, rest)
 
     # Sparse streams contain complete rows only for changed points. Apply
     # their symbols directly, avoiding dense integer and float intermediates.
     # Keep torch.where so zero components preserve reference bits, including -0.
-    reader = _IntegerReader(body)
     result = {}
     active_union = np.zeros(count, dtype=np.bool_) if color_only_budget is not None else None
-    for name, step in zip(FIELDS, steps):
+    requested_device = torch.device(device)
+    for (name, step), (active, indices, values) in zip(zip(FIELDS, steps), parsed_fields):
         value = reference[name]
         shape = value.shape
-        width = math.prod(shape[1:])
-        active = struct.unpack('<I', reader.take(4))[0]
         if color_only_budget is not None and ((name not in allowed_fields and active) or active > color_only_budget):
             raise ValueError('Sparse packet exceeds budget or changes unauthorized fields')
-        if active > count or (width == 0 and active):
-            raise ValueError('Invalid full attribute sparse row count')
-        gaps = _read_unsigned_values(reader, active).astype(np.uint64)
-        if bool((gaps == 0).any()) or (active and int(gaps.sum()) > count):
-            raise ValueError('Invalid full attribute row gaps')
-        indices = np.cumsum(gaps, dtype=np.uint64).astype(np.int64) - 1
-        if active_union is not None:
+        if active_union is not None and active:
             active_union[indices] = True
             if int(active_union.sum()) > color_only_budget:
                 raise ValueError('Sparse attribute union exceeds point budget')
-        values = np.frombuffer(reader.take(active * width * 2), dtype='<i2').copy().reshape(active, width)
-        if active and (bool((values == -32768).any()) or bool((~np.any(values != 0, axis=1)).any())):
-            raise ValueError('Invalid full attribute sparse symbols')
         cached = None if gpu_reference is None else gpu_reference.get(name)
-        requested_device = torch.device(device)
         if cached is not None and (cached.shape != value.shape or
                 cached.device.type != requested_device.type or
                 (requested_device.index is not None and cached.device.index != requested_device.index)):
@@ -1046,7 +1061,7 @@ def _decode_full_attribute_delta(packet, reference, *, frame_index, color_only_b
             gpu_capture[name] = gpu_decoded
             result[name] = decoded
         else:
-            decoded = (value if zero_reference_hash is not None and torch.device(device).type == 'cpu'
+            decoded = (value if zero_reference_hash is not None and requested_device.type == 'cpu'
                        else value.to(device=device, copy=True))
             if active:
                 rows = torch.from_numpy(indices).to(device=device)
@@ -1054,8 +1069,6 @@ def _decode_full_attribute_delta(packet, reference, *, frame_index, color_only_b
                 selected = decoded.index_select(0, rows)
                 decoded.index_copy_(0, rows, torch.where(integer.ne(0), selected + integer * step, selected))
             result[name] = decoded.cpu()
-    if reader.remaining:
-        raise ValueError('Trailing full attribute sparse data')
     if active_union is not None and not active_union.any():
         raise ValueError('Empty sparse attribute packet must be omitted')
     return result
@@ -1480,3 +1493,243 @@ def read_stream_step(directory, frame, *, region_count, depth, rest, max_points=
         count+len(deleted),count,births,deleted,opened,regional,magic in (b'SPG6',b'SPG8'),gs_rows,gs_values,
         extent*region_step,extent*gs_step,sources,pose_symbols,pose_steps,attribute,update,
         timing == 'before_births',stored,feature_packet,inherit_rotation,logscale_packet)
+
+
+def _parse_planar_sparse_section(reader, limit):
+    """Parse one planar sparse motion section directly into (t_rows, t, r_rows, r)."""
+    count = reader.integer()
+    if count > limit:
+        raise ValueError('Too many sparse rows')
+    if count == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_v = np.empty((0, 3), dtype='<i2')
+        return empty_i, empty_v, empty_i, empty_v
+    gaps = _read_unsigned_values(reader, count).astype(np.uint64)
+    if bool((gaps == 0).any()) or int(gaps.sum()) > limit:
+        raise ValueError('Invalid sparse row gap')
+    rows = np.cumsum(gaps, dtype=np.uint64).astype(np.int64) - 1
+    flags = np.frombuffer(reader.take(count), dtype=np.uint8)
+    if bool(((flags < 1) | (flags > 3)).any()):
+        raise ValueError('Invalid planar motion flags')
+    active_t = (flags & 1).astype(bool)
+    active_r = (flags & 2).astype(bool)
+    t = _read_values(reader, int(active_t.sum()), 3)
+    r = _read_values(reader, int(active_r.sum()), 3)
+    return rows[active_t], t, rows[active_r], r
+
+
+def _parse_raw_sparse_section(reader, count):
+    """Parse one delta-row legacy sparse motion section directly into sparse arrays."""
+    blocks = reader.integer()
+    if blocks > count:
+        raise ValueError('More motion blocks than IDs')
+    if blocks == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_v = np.empty((0, 3), dtype='<i2')
+        return empty_i, empty_v, empty_i, empty_v
+    t_rows, t_vals, r_rows, r_vals = [], [], [], []
+    last = -1
+    for _ in range(blocks):
+        gap = reader.integer()
+        if gap < 1:
+            raise ValueError('Sparse row gap must be positive')
+        row = last + gap
+        flags = reader.take(1)[0]
+        if row <= last or row >= count or flags not in (1, 2, 3):
+            raise ValueError('Invalid sparse motion ID or block flags')
+        last = row
+        if flags & 1:
+            t_rows.append(row)
+            t_vals.append(struct.unpack('<3h', reader.take(6)))
+        if flags & 2:
+            r_rows.append(row)
+            r_vals.append(struct.unpack('<3h', reader.take(6)))
+    return (
+        np.asarray(t_rows, dtype=np.int64),
+        np.asarray(t_vals, dtype='<i2').reshape(-1, 3),
+        np.asarray(r_rows, dtype=np.int64),
+        np.asarray(r_vals, dtype='<i2').reshape(-1, 3),
+    )
+
+
+def parse_motion_packet_sparse(packet, expected_frame, expected_regions, prior_count):
+    """Fast sparse parser for GPU-only spatial playback without dense CPU tensors.
+
+    Returns None when the packet uses a non-spatial or newborn format so callers
+    can fall back to the full CPU decoder.
+    """
+    packet = bytes(packet)
+    magic = packet[:4]
+    if magic in MOTION_MAGICS:
+        layout, _ = unpack_layout(packet, MOTION_MAGICS, max_raw_bytes=MAX_RAW_PACKET_BYTES)
+        reader = _IntegerReader(layout)
+        prefix = reader.take(reader.integer())
+        prefix_reader = _IntegerReader(prefix)
+        stream_magic = bytes(prefix_reader.take(4))
+        if stream_magic not in SPATIAL_MAGICS:
+            return None
+        prefix_reader.take(32)  # prior digest
+        frame_index, regions, count, birth_count = [prefix_reader.integer() for _ in range(4)]
+        if birth_count != 0:
+            return None
+        if frame_index != expected_frame or regions != expected_regions or count < 1 or count > prior_count:
+            raise ValueError('Invalid frame index, region count, or Gaussian count')
+        extent, step_extent, step_rotation, gs_step_extent, gs_step_rotation = struct.unpack(
+            '<5d', prefix_reader.take(40))
+        mode = prefix_reader.take(1)[0]
+        if mode == 0:
+            if count != prior_count:
+                raise ValueError('Identity mapping has wrong count')
+            deleted = None
+        elif mode == 1:
+            deleted_count = prefix_reader.integer()
+            if deleted_count != prior_count - count:
+                raise ValueError('Deletion count differs from survivors')
+            gaps = _read_unsigned_values(prefix_reader, deleted_count).astype(np.int64)
+            deleted = gaps.cumsum() + np.arange(deleted_count, dtype=np.int64)
+        else:
+            raise ValueError('Unknown survivor mapping mode')
+        if prefix_reader.integer() != 0:
+            raise ValueError('Spatial candidate tree cannot be reparented')
+        bits = prefix_reader.take((regions + 7) // 8)
+        opened = np.unpackbits(np.frombuffer(bits, dtype=np.uint8), bitorder='little')[:regions].astype(np.bool_)
+        rt_rows, rt_vals, rr_rows, rr_vals = _parse_planar_sparse_section(reader, regions - 1)
+        gt_rows, gt_vals, gr_rows, gr_vals = _parse_planar_sparse_section(reader, count)
+    else:
+        raw = uncompressed_motion_packet(packet)
+        reader = _Reader(raw[:-CHECKSUM_BYTES])
+        stream_magic = bytes(reader.take(4))
+        if stream_magic not in SPATIAL_MAGICS:
+            return None
+        reader.take(32)
+        frame_index, regions, count, birth_count = [reader.integer() for _ in range(4)]
+        if birth_count != 0:
+            return None
+        if frame_index != expected_frame or regions != expected_regions or count < 1 or count > prior_count:
+            raise ValueError('Invalid frame index, region count, or Gaussian count')
+        extent, step_extent, step_rotation, gs_step_extent, gs_step_rotation = struct.unpack(
+            '<5d', reader.take(40))
+        mode = reader.take(1)[0]
+        if mode == 0:
+            if count != prior_count:
+                raise ValueError('Identity mapping has wrong count')
+            deleted = None
+        elif mode == 1:
+            deleted_count = reader.integer()
+            if deleted_count != prior_count - count:
+                raise ValueError('Deletion count differs from survivors')
+            deleted_list = []
+            prev = -1
+            for _ in range(deleted_count):
+                prev += reader.integer() + 1
+                deleted_list.append(prev)
+            deleted = np.asarray(deleted_list, dtype=np.int64)
+        else:
+            raise ValueError('Unknown survivor mapping mode')
+        if reader.integer() != 0:
+            raise ValueError('Spatial candidate tree cannot be reparented')
+        bits = reader.take((regions + 7) // 8)
+        opened = np.unpackbits(np.frombuffer(bits, dtype=np.uint8), bitorder='little')[:regions].astype(np.bool_)
+        rt_rows, rt_vals, rr_rows, rr_vals = _parse_raw_sparse_section(reader, regions - 1)
+        gt_rows, gt_vals, gr_rows, gr_vals = _parse_raw_sparse_section(reader, count)
+    return dict(
+        frame_index=frame_index,
+        regions=regions,
+        count=count,
+        deleted=deleted,
+        opened=opened,
+        extent=float(extent),
+        step_extent=float(step_extent),
+        step_rotation=float(step_rotation),
+        gs_step_extent=float(gs_step_extent),
+        gs_step_rotation=float(gs_step_rotation),
+        rt_rows=rt_rows,
+        rt_vals=rt_vals,
+        rr_rows=rr_rows,
+        rr_vals=rr_vals,
+        gt_rows=gt_rows,
+        gt_vals=gt_vals,
+        gr_rows=gr_rows,
+        gr_vals=gr_vals,
+        spatial_relative=stream_magic in (
+            RELATIVE_SPATIAL_MAGIC, RELATIVE_TRANSLATION_ONLY_SPATIAL_MAGIC, b'SPG6', b'SPG8'),
+        inherit_birth_rotation=stream_magic in TRANSLATION_ONLY_MAGICS,
+    )
+
+
+def parse_opacity_packet_sparse(packet, frame_index, count):
+    """Fast sparse parser for opacity updates without CPU reference hashing."""
+    packet = bytes(packet)
+    if packet[:4] in OPACITY_MAGICS:
+        layout, _ = unpack_layout(packet, OPACITY_MAGICS,
+                                  max_raw_bytes=OPACITY_HEADER.size + MAX_OPACITY_BODY_BYTES)
+        reader = _IntegerReader(layout)
+        header, pkt_count, nonzero, _ = _opacity_header(reader)
+        magic, frame, _, _, step, _, _, _ = OPACITY_HEADER.unpack(header)
+        if frame != frame_index or pkt_count != count:
+            raise ValueError('Opacity metadata differs from frame')
+        gaps = _read_unsigned_values(reader, nonzero).astype(np.uint64)
+        if bool((gaps == 0).any()) or int(gaps.sum()) > count:
+            raise ValueError('Invalid opacity row gaps')
+        rows = np.cumsum(gaps, dtype=np.uint64).astype(np.int64) - 1
+        values = _read_values(reader, nonzero, 1).reshape(-1)
+    else:
+        if len(packet) < OPACITY_HEADER.size:
+            raise ValueError('Truncated opacity header')
+        magic, frame, pkt_count, nonzero, step, length, checksum, prior = OPACITY_HEADER.unpack_from(packet)
+        if magic not in MODES.values() or frame != frame_index or pkt_count != count:
+            raise ValueError('Invalid opacity packet header')
+        decoder = zlib.decompressobj()
+        body = decoder.decompress(packet[OPACITY_HEADER.size:], length + 1)
+        if len(body) != length or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+            raise ValueError('Opacity body length or trailer mismatch')
+        prefix = OPACITY_HEADER.pack(magic, frame, pkt_count, nonzero, step, length, 0, prior)
+        if zlib.crc32(prefix + body) != checksum:
+            raise ValueError('Opacity checksum mismatch')
+        rows_list, vals_list, offset, previous = [], [], 0, -1
+        for _ in range(nonzero):
+            gap, offset = _read_varint(body, offset)
+            previous += gap
+            rows_list.append(previous)
+            vals_list.append(struct.unpack_from('<h', body, offset)[0])
+            offset += 2
+        rows = np.asarray(rows_list, dtype=np.int64)
+        values = np.asarray(vals_list, dtype='<i2')
+    mode = next(name for name, identifier in MODES.items() if identifier == magic)
+    return mode, float(step), rows, values
+
+
+def parse_full_attribute_packet_sparse(packet, frame_index, count, rest):
+    """Fast sparse parser for FUA3 packets without CPU reference hashing."""
+    if len(packet) < HEADER.size:
+        raise ValueError('Truncated full attribute packet')
+    magic, frame, rows, coeff, *tail = HEADER.unpack_from(packet)
+    steps, length, prior, checksum = tuple(tail[:3]), tail[3], tail[4], tail[5]
+    if magic != PLANAR_MAGIC or frame != frame_index or rows != count or coeff != rest:
+        raise ValueError('Full attribute packet metadata differs')
+    decoder = zlib.decompressobj()
+    body = decoder.decompress(packet[HEADER.size:], length + 1)
+    if len(body) != length or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError('Invalid full attribute compressed length')
+    prefix = HEADER.pack(magic, frame, rows, coeff, *steps, length, prior, 0)
+    if zlib.crc32(prefix + body) != checksum:
+        raise ValueError('Full attribute checksum mismatch')
+    parsed = _parse_sparse_zigzag_byteplane(body, count, rest)
+    return tuple(float(s) for s in steps), parsed
+
+
+def parse_regional_full_packet_sparse(packet, frame_index, nodes, rest):
+    """Fast sparse parser for RFA1 regional attribute packets."""
+    packet = bytes(packet)
+    if len(packet) < REGIONAL_ATTRIBUTE_HEADER.size:
+        raise ValueError('Truncated regional attributes')
+    magic, encoded_frame, n_attr, n_alpha = REGIONAL_ATTRIBUTE_HEADER.unpack_from(packet)
+    if (magic != REGIONAL_ATTRIBUTE_MAGIC or encoded_frame != frame_index or
+            len(packet) != REGIONAL_ATTRIBUTE_HEADER.size + n_attr + n_alpha or not (n_attr or n_alpha)):
+        raise ValueError('Invalid regional attribute packet')
+    offset = REGIONAL_ATTRIBUTE_HEADER.size
+    attr = (parse_full_attribute_packet_sparse(packet[offset:offset + n_attr], frame_index, nodes, rest)
+            if n_attr else None)
+    alpha = (parse_opacity_packet_sparse(packet[offset + n_attr:], frame_index, nodes)
+             if n_alpha else None)
+    return attr, alpha

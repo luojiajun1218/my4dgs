@@ -386,20 +386,21 @@ def encode_motion(previous_state, frame_index, extent, previous_rows, owner,
     if birth_pose_steps is not None:
         steps=tuple(float(v) for v in birth_pose_steps)
         if len(steps)!=2 or not all(math.isfinite(v) and v>0 for v in steps):raise ValueError('Invalid birth pose steps')
-        parent_xyz,parent_rotation=compose_decoded_survivors(previous_state,extent,previous_rows,
-            owner,parents,rt,rr,gt,gr,translation_step_extent,rotation_step_rad,
-            gs_translation_step_extent=gs_translation_step_extent,
-            gs_rotation_step_rad=gs_rotation_step_rad,spatial_open=spatial_open,
-            spatial_relative=spatial_relative, inherit_birth_rotation=inherit_birth_rotation)
-        predictor=torch.cat((parent_xyz[sources],torch.nn.functional.normalize(parent_rotation[sources],dim=-1)),1)
-        values=torch.cat((birth_xyz,birth_rotation),1)
-        scale=values.new_tensor([steps[0]]*3+[steps[1]]*4)
-        if inherit_birth_rotation:
-            predictor, values, scale = predictor[:, :3], values[:, :3], scale[:3]
-        symbols=torch.round((values-predictor)/scale).to(torch.int64)
-        if bool((symbols.abs()>2147483647).any()):raise ValueError('Birth pose symbol exceeds signed32')
         result.extend(struct.pack('<2d',*steps))
-        for value in symbols.flatten().tolist():result.extend(_uvar(2*value if value>=0 else -2*value-1))
+        if len(sources):
+            parent_xyz,parent_rotation=compose_decoded_survivors(previous_state,extent,previous_rows,
+                owner,parents,rt,rr,gt,gr,translation_step_extent,rotation_step_rad,
+                gs_translation_step_extent=gs_translation_step_extent,
+                gs_rotation_step_rad=gs_rotation_step_rad,spatial_open=spatial_open,
+                spatial_relative=spatial_relative, inherit_birth_rotation=inherit_birth_rotation)
+            predictor=torch.cat((parent_xyz[sources],torch.nn.functional.normalize(parent_rotation[sources],dim=-1)),1)
+            values=torch.cat((birth_xyz,birth_rotation),1)
+            scale=values.new_tensor([steps[0]]*3+[steps[1]]*4)
+            if inherit_birth_rotation:
+                predictor, values, scale = predictor[:, :3], values[:, :3], scale[:3]
+            symbols=torch.round((values-predictor)/scale).to(torch.int64)
+            if bool((symbols.abs()>2147483647).any()):raise ValueError('Birth pose symbol exceeds signed32')
+            for value in symbols.flatten().tolist():result.extend(_uvar(2*value if value>=0 else -2*value-1))
     else:
         for xyz, rotation in zip(birth_xyz.tolist(), birth_rotation.tolist()):
             result.extend(struct.pack('<3f', *xyz) if inherit_birth_rotation else struct.pack('<3f4f', *xyz, *rotation))

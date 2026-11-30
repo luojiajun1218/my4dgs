@@ -14,4 +14,4 @@ QUEEN 实际保存的 299 个动态压缩文件平均 9733.00 KB/帧，不包含
 
 该运行使用原始共同内参的去畸变 COLMAP 相机，Trimming 和 VRheadset 的本项目最佳结果采用另一套相机标定及图像空间变换；Discussion 的本项目结果还使用训练视角颜色校正。首帧初始化和相机条件不完全相同，不能把 PSNR 差异直接归因于动态方法。MVS 点云生成包含测试相机，故测试视角几何并非严格未见。该结果是本机复现，不等同论文原表。
 
-配置、完整日志、逐帧输出及数据来源：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/external/queen/discussion`；图像输入清单：`/home/gamer-02/Documents/DeepLearning/my4dgs/tmp/meetroom_depth0-5_300frames_20261122T202218/external_inputs/discussion/manifest.json`。
+配置、完整日志、逐帧输出及数据来源：`/home/gamer-02/Documents/DeepLearning/my4dgs/output/meetroom/comparison/queen_hicom_recongs_s2gs_20261122T202218/queen/discussion`；图像输入清单：`/home/gamer-02/Documents/DeepLearning/my4dgs/data/meetroom/legacy_ablation_20261122/meetroom_depth0-5_300frames_20261122T202218/external_inputs/discussion/manifest.json`。

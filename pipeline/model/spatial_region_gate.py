@@ -506,13 +506,19 @@ def spatial_accumulate(values, parents):
     Integer-valued inputs stay integer-valued: quantize corrections once,
     sum their symbols, and multiply by the quantization step only afterwards.
     """
+    n = len(values)
+    if n <= 1:
+        return values
+    # In the fixed breadth-first octree, level k (length 8^k) only indexes
+    # parents in level k-1 (at [prev_start, start)). Indexing only the previous
+    # level avoids O(L^2) repeated torch.cat copies while keeping autograd intact.
     parts = [values[:1]]
-    start, width = 1, 8
-    while start < len(values):
-        end = min(start + width, len(values))
-        previous = torch.cat(parts)
-        parts.append(values[start:end] + previous[parents[start:end]])
-        start, width = end, width * 8
+    prev_start, start, width = 0, 1, 8
+    while start < n:
+        end = min(start + width, n)
+        parent_offsets = parents[start:end] - prev_start
+        parts.append(values[start:end] + parts[-1][parent_offsets])
+        prev_start, start, width = start, end, width * 8
     return torch.cat(parts)
 
 class SpatialGateController:
@@ -633,9 +639,18 @@ class SpatialGateController:
     def _gate_probabilities(self):
         # Temperature controls the relaxed derivative, while the actual
         # Bernoulli probability remains sigmoid(logit) in the recoding mode.
+        cache = getattr(self, '_step_cache', None)
+        if cache is not None and torch.is_grad_enabled():
+            key = ('gate_prob', self.last_step, self.gate_logits._version)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
         prob = torch.sigmoid(self.gate_logits if self.binary_concrete_gates else
                              self.gate_logits / self._gate_temperature())
-        return prob * self.split_eligible.to(prob)
+        result = prob * self.split_eligible.to(prob)
+        if cache is not None and torch.is_grad_enabled():
+            cache[key] = result
+        return result
 
     def _frontier_probabilities(self):
         return self.opened.to(self.gate_logits) if self._hard_gate_frozen else self._gate_probabilities()
@@ -674,6 +689,12 @@ class SpatialGateController:
             include_ancestors=include_ancestors)
 
     def _path_weights(self, probabilities):
+        cache = getattr(self, '_step_cache', None)
+        if cache is not None:
+            key = ('path_weights', id(probabilities), probabilities.requires_grad, torch.is_grad_enabled())
+            cached = cache.get(key)
+            if cached is not None and cached[0] is probabilities:
+                return cached[1]
         reach, weights = torch.ones_like(self.gs_translation[:, 0]), []
         for level in range(self.spatial_paths.shape[1]):
             if level == self.spatial_paths.shape[1] - 1:
@@ -682,4 +703,7 @@ class SpatialGateController:
                 split = probabilities[self.spatial_paths[:, level]]
                 weights.append(reach * (1 - split))
                 reach = reach * split
-        return torch.stack(weights, -1)
+        result = torch.stack(weights, -1)
+        if cache is not None:
+            cache[key] = (probabilities, result)
+        return result

@@ -51,7 +51,7 @@ class _TrainingSSIMCache:
                 device=image.device, dtype=image.dtype)
         return self._windows[key]
 
-    def prepare(self, image, target, size):
+    def prepare(self, image, target, size, *, source=None):
         if (target.requires_grad or image.device != target.device or image.dtype != target.dtype or
                 torch.is_autocast_enabled(image.device.type)):
             return None
@@ -65,21 +65,22 @@ class _TrainingSSIMCache:
         needed = resized_bytes * (2 + (tuple(target.shape[-2:]) != tuple(size)))
         if needed > budget:
             return None
+        anchor = target if source is None else source
         try:
-            version = target._version
+            version = anchor._version
         except RuntimeError:  # Inference tensors do not expose a version counter.
             return None
-        key = (id(target), version, tuple(size))
+        key = (id(anchor), version, tuple(size), image.device, image.dtype)
         entry = self._targets.get(key)
-        if entry is not None and entry[0]() is target:
+        if entry is not None and entry[0]() is anchor:
             self._targets.move_to_end(key)
             return (target if entry[1] is None else entry[1], *entry[2:5])
         if entry is not None:
             self._target_bytes -= entry[5]
             del self._targets[key]
         # Device-cached views retain their target tensors across steps. With
-        # CPU-only view caching, each device copy can die after one step; its
-        # cached SSIM moments cannot be reused and should not occupy GPU RAM.
+        # CPU-only view caching, keying on the long-lived CPU source tensor lets
+        # fixed target SSIM moments survive across steps until the frame ends.
         for stale_key, stale in list(self._targets.items()):
             if stale[0]() is None:
                 self._target_bytes -= stale[5]
@@ -98,7 +99,7 @@ class _TrainingSSIMCache:
             while self._targets and self._target_bytes + nbytes > budget:
                 _, old = self._targets.popitem(last=False)
                 self._target_bytes -= old[5]
-            self._targets[key] = (weakref.ref(target), stored_resized, mean, variance, window, nbytes)
+            self._targets[key] = (weakref.ref(anchor), stored_resized, mean, variance, window, nbytes)
             self._target_bytes += nbytes
         return resized, mean, variance, window
 
@@ -155,12 +156,12 @@ def _add_component(total, value, name, components):
         components[name] = value.detach()
     return total + value
 
-def motion_photometric_loss(image, target, lambda_dssim, factor=1, *, metric='l1', cache=None):
+def motion_photometric_loss(image, target, lambda_dssim, factor=1, *, metric='l1', cache=None, cache_source=None):
     if metric not in ('l1', 'rmse'):
         raise ValueError('Photometric pixel loss must be l1 or rmse')
     size = (tuple(max(1, value // factor) for value in image.shape[-2:])
             if factor > 1 else tuple(image.shape[-2:]))
-    cached = cache.prepare(image, target, size) if cache is not None else None
+    cached = cache.prepare(image, target, size, source=cache_source) if cache is not None else None
     if factor > 1:
         image = interpolate(image[None], size=size, mode='area')[0]
         if cached is None:
@@ -185,6 +186,20 @@ def compute_training_loss(self, viewpoint, step, regularization_weight=1., *,
     Optional ``components`` receives detached, already-weighted terms from this
     same forward pass; no diagnostic work or extra render is performed by default.
     """
+    motion = getattr(self, 'motion', None)
+    if motion is not None:
+        motion._step_cache = {}
+    try:
+        return _compute_training_loss_body(
+            self, viewpoint, step, regularization_weight,
+            early_replacement=early_replacement, components=components)
+    finally:
+        if motion is not None:
+            motion._step_cache = None
+
+
+def _compute_training_loss_body(self, viewpoint, step, regularization_weight=1., *,
+                                early_replacement=False, components=None):
     if components is not None:
         components.clear()
     package = self.forward(viewpoint, training=True)
@@ -199,8 +214,14 @@ def compute_training_loss(self, viewpoint, step, regularization_weight=1., *,
     cache = getattr(self, '_training_ssim_cache', None)
     if cache is None:
         cache = self._training_ssim_cache = _TrainingSSIMCache()
-    image_loss = motion_photometric_loss(image, viewpoint.image,
-                                         self.config.lambda_dssim, factor, metric=metric, cache=cache)
+    cache_source = getattr(viewpoint, '_ssim_cache_source', None)
+    if cache_source is not None:
+        image_loss = motion_photometric_loss(image, viewpoint.image,
+                                             self.config.lambda_dssim, factor, metric=metric,
+                                             cache=cache, cache_source=cache_source)
+    else:
+        image_loss = motion_photometric_loss(image, viewpoint.image,
+                                             self.config.lambda_dssim, factor, metric=metric, cache=cache)
     loss = image_loss
     full_cfg = getattr(self.config, 'full_update', None)
     mix = ((full_cfg.repair_rmse_mix if step > self.motion_steps else full_cfg.motion_rmse_mix)
